@@ -19,30 +19,53 @@
 
 import logging
 import logging.handlers as py_handlers
-import os
 import re
 import sys
 from logging import Formatter, StreamHandler
+from urllib.parse import parse_qsl, urlparse
 
 from configs.logs import (
     LOG_BACKUP_COUNT,
     LOG_FILE_SIZE_BYTES,
-    LOG_FOLDER,
     LOG_FORMAT,
+    LOG_PATH,
 )
+
+SECRET_PATH_SEGMENT_MIN_LENGTH = 16
+SECRET_QUERY_VALUE_MIN_LENGTH = 12
+
+GENERIC_HIDING_PATTERNS = {
+    r'NEK\:\w+': '[SGX_KEY]',
+    r'(?i)([?&](?:auth|token|apikey|api_key)=)[^&\s,\'"]+': r'\1[HIDDEN]',
+}
+
+
+def compose_url_hiding_patterns(url, label):
+    patterns = {}
+    if not url:
+        return patterns
+    parsed = urlparse(url)
+    if parsed.query:
+        patterns[re.escape(parsed.query)] = f'[{label}_QUERY]'
+        for _, value in parse_qsl(parsed.query):
+            if len(value) >= SECRET_QUERY_VALUE_MIN_LENGTH:
+                patterns[re.escape(value)] = f'[{label}_QUERY_VALUE]'
+    if parsed.password:
+        patterns[re.escape(parsed.password)] = f'[{label}_PASSWORD]'
+    for segment in parsed.path.split('/'):
+        if len(segment) >= SECRET_PATH_SEGMENT_MIN_LENGTH:
+            patterns[re.escape(segment)] = f'[{label}_PATH_SEGMENT]'
+    if parsed.hostname:
+        patterns[re.escape(parsed.hostname)] = f'[{label}_IP]'
+    return patterns
 
 
 def compose_hiding_patterns(sgx_url, endpoint):
-    from urllib.parse import urlparse
-    sgx_ip = urlparse(sgx_url).hostname if sgx_url else None
-    eth_ip = urlparse(endpoint).hostname if endpoint else None
-    patterns = {}
-    if sgx_ip:
-        patterns[rf'{sgx_ip}'] = '[SGX_IP]'
-    if eth_ip:
-        patterns[rf'{eth_ip}'] = '[ETH_IP]'
-    patterns[r'NEK\:\w+'] = '[SGX_KEY]'
-    return patterns
+    return {
+        **compose_url_hiding_patterns(sgx_url, 'SGX'),
+        **compose_url_hiding_patterns(endpoint, 'ETH'),
+        **GENERIC_HIDING_PATTERNS,
+    }
 
 
 class HidingFormatter(Formatter):
@@ -91,29 +114,8 @@ def create_stream_handler(sgx_url, endpoint):
 
 
 def init_logger(sgx_url, endpoint):
-    handlers = [create_stream_handler(sgx_url, endpoint)]
-    logging.basicConfig(level=logging.DEBUG, handlers=handlers)
-
-
-def init_agent_logger(agent_name, node_id, sgx_url, endpoint):
-    log_path = get_log_filepath(agent_name, node_id)
     handlers = [
-        create_file_handler(log_path, sgx_url, endpoint),
+        create_file_handler(LOG_PATH, sgx_url, endpoint),
         create_stream_handler(sgx_url, endpoint),
     ]
     logging.basicConfig(level=logging.DEBUG, handlers=handlers)
-
-
-def add_file_handler(logger, agent_name, node_id, sgx_url, endpoint):
-    log_path = get_log_filepath(agent_name, node_id)
-    logger.addHandler(create_file_handler(log_path, sgx_url, endpoint))
-
-
-def get_log_filepath(agent_name, node_id):
-    if node_id is None:  # production
-        log_filename = agent_name.lower() + ".log"
-    else:  # test
-        log_filename = agent_name.lower() + '_' + str(node_id) + ".log"
-    log_filepath = os.path.join(LOG_FOLDER, log_filename)
-
-    return log_filepath
